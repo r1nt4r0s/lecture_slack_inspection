@@ -2,6 +2,7 @@
 
 promptfooconfig.yml の providers の config:
   mode: decisions（新方式。既定）／luna（予備経路だけ）／llm_score（旧方式）
+        ／bedrock_b（Bedrock 版ベースライン）／bedrock（改善版）
   model: 判定のモデル（省略時は mode ごとの既定。decisions・luna は gpt-6-luna、llm_score は gpt-4o-mini）
   prompts_from_head: true なら、プロンプトを git の HEAD の版から読む（既定は false＝作業ツリーの版）
 

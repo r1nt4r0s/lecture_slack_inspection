@@ -4,9 +4,11 @@ description: slack inspection - ViolationDetector eval (PJT04 dataset)
 
 providers:
   - id: file://provider.py
-    label: decisions
+    label: "{{ env.EVAL_MODE | default('decisions') }}"
     config:
-      mode: decisions   # decisions（新方式）／luna（予備経路だけ）／llm_score（旧方式）
+      # 環境変数 EVAL_MODE で選ぶ。decisions（新方式）／luna（予備経路だけ）／llm_score（旧方式）
+      # ／bedrock_b（Bedrock 版ベースライン）／bedrock（改善版）
+      mode: "{{ env.EVAL_MODE | default('decisions') }}"
       # model: gpt-6-luna   # 省略時は mode ごとの既定
       workers: 4         # 同時に判定する数。スロットリングが出たら下げる
       # prompts_from_head: true   # プロンプトを git の HEAD の版から読む（既定は作業ツリーの版）

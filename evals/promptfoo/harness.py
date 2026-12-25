@@ -31,8 +31,10 @@ import requests  # noqa: E402
 from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
+from app_inspect.services.bedrock_client import DEFAULT_MODEL_ID, create_runtime_client  # noqa: E402
 
-MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini"}
+MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini",
+          "bedrock_b": DEFAULT_MODEL_ID, "bedrock": DEFAULT_MODEL_ID}
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 RETRY_WAIT_SEC = 3.0
@@ -43,6 +45,10 @@ PRICES = {
     ("decisions", "gpt-6-luna"): {"in": 0.10, "cached": 0.10, "out": 0.0},
     ("chat", "gpt-6-luna"): {"in": 0.10, "cached": 0.01, "out": 0.50},
     ("chat", "gpt-4o-mini"): {"in": 0.15, "cached": 0.075, "out": 0.60},
+    # AWS の料金ページでは未確認（第三者のまとめの値。Lite の cached は、Micro と同じ「入力の 25%」と仮定）。
+    # 報告に使う前に https://aws.amazon.com/bedrock/pricing/ で確かめること
+    ("converse", "us.amazon.nova-micro-v1:0"): {"in": 0.035, "cached": 0.00875, "out": 0.14},
+    ("converse", "us.amazon.nova-lite-v1:0"): {"in": 0.06, "cached": 0.015, "out": 0.24},
 }
 
 _tl = threading.local()
@@ -80,6 +86,24 @@ class RecordingClient:
         self._real = real
         self.api_key = real.api_key
         self.chat = _Chat(real.chat)
+
+
+class RecordingBedrockClient:
+    """boto3 の bedrock-runtime の代わり。converse_json は converse だけを使う"""
+
+    def __init__(self, real):
+        self._real = real
+
+    def converse(self, **kw):
+        t0 = time.time()
+        resp = self._real.converse(**kw)
+        u = resp.get("usage") or {}
+        cached = u.get("cacheReadInputTokens", 0) or 0
+        # inputTokens はキャッシュの読み書きの分を含まない
+        total_in = u.get("inputTokens", 0) + cached + (u.get("cacheWriteInputTokens", 0) or 0)
+        _calls().append({"api": "converse", "model": kw.get("modelId"), "in": total_in, "cached": cached,
+                         "out": u.get("outputTokens", 0), "sec": round(time.time() - t0, 3)})
+        return resp
 
 
 _real_post = requests.post
@@ -188,12 +212,18 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
            prompts_from_head: bool = False) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
     model = model or MODELS[mode]
-    client = get_client(prompts_from_head)
+    bedrock = None
+    if vd.uses_bedrock(mode):
+        os.environ["BEDROCK_MODEL_ID"] = model  # 本番と同じく、モデルは環境変数で決まる
+        bedrock, client = RecordingBedrockClient(create_runtime_client()), None
+    else:
+        client = get_client(prompts_from_head)
     last_err = ""
     calls: list = []
     for attempt in range(retries + 1):
         _tl.calls = []
-        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode)
+        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode,
+                                   bedrock_client=bedrock)
         t0 = time.time()
         try:
             res = det.detect(text)
