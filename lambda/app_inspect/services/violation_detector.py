@@ -485,6 +485,8 @@ class ViolationDetector:
                 schema=request.schema,
                 tool_name="record_classification",
             )
+            if act_judge.needs_decided_check(output):
+                output = {**output, **self._ask_decided(text)}
             return act_judge.interpret(output, extra_articles), "Bedrock"
         except (BedrockOutputError, act_judge.InvalidJudgement) as e:
             # 同じ問い方をやり直しても同じ出力になりやすいので、問い方の違う経路 B で判定する
@@ -492,6 +494,21 @@ class ViolationDetector:
             return self._judge_by_chat_pipeline(text, articles), "Bedrock-fallback"
         except Exception as e:
             return {"is_violation": False, "reason": f"LLM判定エラー: {e}"}, "Bedrock"
+
+    def _ask_decided(self, text: str) -> dict:
+        request = act_judge.build_decided_request(text)
+        try:
+            return converse_json(
+                self.bedrock_client,
+                model_id=self.judge_model,
+                system=[{"text": request.system}],
+                user_text=request.user,
+                schema=request.schema,
+                tool_name="record_decision",
+            )
+        except BedrockOutputError as e:
+            logger.warning("Decided check is unusable, treating the post as decided: %s", e)
+            return {}
 
     def _judge_by_chat_pipeline(self, text: str, articles: list) -> dict:
         articles_text = _articles_text(articles)

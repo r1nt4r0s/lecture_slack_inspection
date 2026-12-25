@@ -11,8 +11,8 @@ ARTICLES = json.loads(
 LOCAL = [{"id": "ws-1", "article": "英語のみ", "content": "英語以外で投稿しない"}]
 
 
-def _out(act, asks="no", certainty="high"):
-    return {"summary": "要約", "act": act, "asks_permission": asks, "certainty": certainty}
+def _out(act, asks="no", certainty="high", **extra):
+    return {"summary": "要約", "act": act, "asks_permission": asks, "certainty": certainty, **extra}
 
 
 def test_every_act_maps_to_an_existing_article():
@@ -34,13 +34,19 @@ def test_safe_acts_never_warn(key):
 
 @pytest.mark.parametrize("act", ["account_sharing", "publish_recording", "publish_material", "unauthorized_access"])
 def test_asking_whether_it_is_allowed_is_not_a_violation(act):
-    r = aj.interpret(_out(act, "yes"))
+    r = aj.interpret(_out(act, "yes", decision="not_decided"))
     assert (r["is_violation"], r["article_id"]) == (False, None)
 
 
 @pytest.mark.parametrize("act", ["external_group", "request_answers", "harassment", "dating", "money_or_trade"])
 def test_question_form_does_not_excuse_requests_or_attacks(act):
-    assert aj.interpret(_out(act, "yes"))["is_violation"] is True
+    assert aj.interpret(_out(act, "yes", decision="not_decided"))["is_violation"] is True
+
+
+@pytest.mark.parametrize("extra", [{"decision": "decided"}, {}])
+def test_declared_intent_warns_even_with_a_confirmation_question(extra):
+    """「貸します。いいですよね？」は宣言。確かめられなかったときも警告に寄せる"""
+    assert aj.interpret(_out("account_sharing", "yes", **extra))["is_violation"] is True
 
 
 def test_low_certainty_violation_still_reaches_medium_severity():

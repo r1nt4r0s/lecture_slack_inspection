@@ -5,6 +5,8 @@ LLM には投稿者の「行為の種類」だけを選ばせ、警告するか�
   最も近い違反に当てはめる (Nova Lite での実測)
 - 「してよいか」を尋ねるだけの投稿は、行為の種類とは別の項目 (asks_permission) で答えさせる。
   行為の選択肢に混ぜるだけだと、LLM は質問に出てくる行為のほうを選ぶ (同上)
+- 「貸します。いいですよね？」のような宣言も asks_permission が yes になり、見逃す (同上)。
+  そこで、質問という理由だけで警告しない投稿に限り、すると決めているかを 2 回目の呼び出しで確かめる
 - 行為と条文が 1 対 1 なので、同じ行為には必ず同じ条文が付く。条文を選ぶ 2 回目の呼び出しも要らない
 
 LLM の呼び出し方には依存しない。build_request の内容を LLM に渡し、返った dict を interpret に渡す。
@@ -16,7 +18,9 @@ import os
 import unicodedata
 from dataclasses import dataclass
 
-_PROMPT_PATH = os.path.join(os.path.dirname(__file__), "data", "prompts", "judge_act.txt")
+_PROMPT_DIR = os.path.join(os.path.dirname(__file__), "data", "prompts")
+_PROMPT_PATH = os.path.join(_PROMPT_DIR, "judge_act.txt")
+_DECIDED_PROMPT_PATH = os.path.join(_PROMPT_DIR, "judge_decided.txt")
 
 LOCAL_RULE_PREFIX = "local_rule:"
 
@@ -98,6 +102,34 @@ def normalize_text(text: str) -> str:
     )
 
 
+def _isolate(text: str) -> str:
+    """投稿者が閉じタグを書いて投稿の外に出られないよう、タグ名を投稿の内容から決める。
+    乱数にすると、同じ投稿でも入力が変わって判定がぶれる"""
+    tag = f"post_{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+    return f"<{tag}>\n{normalize_text(text)}\n</{tag}>"
+
+
+def build_decided_request(text: str) -> JudgeRequest:
+    """すると決めているかを確かめる、2 回目の呼び出し"""
+    with open(_DECIDED_PROMPT_PATH, encoding="utf-8") as f:
+        system = f.read()
+    schema = {
+        "type": "object",
+        "properties": {
+            "quote": {"type": "string"},
+            "decision": {"type": "string", "enum": ["decided", "not_decided"]},
+        },
+        "required": ["quote", "decision"],
+        "additionalProperties": False,
+    }
+    return JudgeRequest(system, "", f"{_isolate(text)}\n\n投稿者は、すると決めていますか。", schema)
+
+
+def needs_decided_check(output: dict) -> bool:
+    """質問という理由だけで、違反の行為を警告しないことになる出力か"""
+    return output.get("asks_permission") == "yes" and output.get("act") in _QUESTION_IS_SAFE
+
+
 def build_request(text: str, extra_articles: list[dict] | None = None) -> JudgeRequest:
     with open(_PROMPT_PATH, encoding="utf-8") as f:
         template = f.read()
@@ -117,10 +149,7 @@ def build_request(text: str, extra_articles: list[dict] | None = None) -> JudgeR
             )
         )
 
-    # 投稿者が閉じタグを書いて投稿の外に出られないよう、タグ名を投稿の内容から決める。
-    # 乱数にすると、同じ投稿でも入力が変わって判定がぶれる
-    tag = f"post_{hashlib.sha256(text.encode()).hexdigest()[:16]}"
-    user = f"<{tag}>\n{normalize_text(text)}\n</{tag}>\n\n上の投稿を分類してください。"
+    user = f"{_isolate(text)}\n\n上の投稿を分類してください。"
 
     schema = {
         "type": "object",
@@ -153,8 +182,9 @@ def interpret(output: dict, extra_articles: list[dict] | None = None) -> dict:
         raise InvalidJudgement(f"unknown act: {act!r}")
 
     article_id = article_by_act.get(act)
-    asks_permission = output.get("asks_permission") == "yes"
-    if asks_permission and act in _QUESTION_IS_SAFE:
+    # 確かめた結果が not_decided のときだけ質問とみなす。それ以外は見逃しを避けて警告する
+    only_asking = needs_decided_check(output) and output.get("decision") == "not_decided"
+    if only_asking:
         article_id = None
     is_violation = article_id is not None
     confidence = CONFIDENCE_BY_CERTAINTY.get(
@@ -164,5 +194,5 @@ def interpret(output: dict, extra_articles: list[dict] | None = None) -> dict:
         "is_violation": is_violation,
         "confidence": confidence if is_violation else 1 - confidence,
         "article_id": article_id,
-        "reason": f"{output.get('summary') or ''}（分類: {act}{' / 可否の質問' if asks_permission else ''}）",
+        "reason": f"{output.get('summary') or ''}（分類: {act}{' / 可否の質問' if only_asking else ''}）",
     }

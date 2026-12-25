@@ -125,3 +125,28 @@ def test_malformed_tool_output_error_falls_back_to_route_b(bedrock):
         {"decision": "safe", "candidates": [], "reason": "r"}), EXPECTED)
 
     assert _detect(client, "bedrock").method == "Bedrock-fallback"
+
+
+@pytest.mark.parametrize("second,warns", [
+    (_tool_response({"quote": "q", "decision": "not_decided"}), False),
+    (_tool_response({"quote": "q", "decision": "decided"}), True),
+    (TEXT_ONLY, True),
+])
+def test_permission_question_is_double_checked(bedrock, second, warns):
+    client, stub = bedrock
+    stub.add_response("converse", _tool_response(
+        {"summary": "s", "act": "account_sharing", "asks_permission": "yes", "certainty": "high"}),
+        {**EXPECTED, "system": ANY})
+    stub.add_response("converse", second, {**EXPECTED, "system": ANY})
+
+    assert _detect(client, "bedrock").is_violation is warns
+
+
+def test_failed_double_check_is_an_error_not_safe(bedrock):
+    client, stub = bedrock
+    stub.add_response("converse", _tool_response(
+        {"summary": "s", "act": "account_sharing", "asks_permission": "yes", "certainty": "high"}),
+        {**EXPECTED, "system": ANY})
+    stub.add_client_error("converse", "ThrottlingException")
+
+    assert _detect(client, "bedrock").reason.startswith("LLM判定エラー")
