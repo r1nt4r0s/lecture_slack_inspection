@@ -40,7 +40,7 @@ jobs:
           fi
 
           # Ensure test deps exist even if requirements files are missing/incomplete
-          python -m pip install -U pytest pytest-mock jsonschema
+          python -m pip install -U pytest pytest-mock jsonschema pyyaml
 
       - name: Run tests
         shell: bash

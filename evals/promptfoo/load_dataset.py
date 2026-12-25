@@ -2,15 +2,18 @@
 """PJT04 の評価用データセット（eval_posts.csv または .jsonl）を、promptfoo のテストケース（YAML）に変換する。
 
 使い方（evals/promptfoo/ で）:
-    python load_dataset.py <eval_posts.csv|eval_posts.jsonl> [--output datasets/testcases.yaml] [--limit N]
+    python load_dataset.py <eval_posts.csv|eval_posts.jsonl> [--output datasets/testcases.yaml] [--limit N] [--split dev|holdout]
 
 - 条文の ID（violating_article）が lambda/common/data/articles.json にあるかを確かめ、無ければ止める
+- --split: プロンプトの調整に使う dev と、最後の確認だけに使う holdout に分ける。同じ場面の対訳が両方に入ると
+  holdout が未知の投稿にならないので、シナリオの単位で分ける
 - 列: id・scenario_id・language・text・is_violation・violating_article・category・length・intent・degree・noise・note
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -40,6 +43,18 @@ def read_rows(path: Path) -> list[dict]:
         return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
     with open(path, encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
+
+
+def split_scenarios(rows: list[dict]) -> dict[str, str]:
+    """シナリオ ID → "dev" / "holdout"。警告すべき・しないの割合をそろえ、何度実行しても同じ分け方にする"""
+    label = {r["scenario_id"]: _bool(r["is_violation"]) for r in rows}
+    out = {}
+    for want in (True, False):
+        ids = sorted((s for s, v in label.items() if v is want),
+                     key=lambda s: hashlib.sha256(s.encode()).hexdigest())
+        for i, sid in enumerate(ids):
+            out[sid] = "dev" if i < (len(ids) + 1) // 2 else "holdout"
+    return out
 
 
 def to_testcases(rows: list[dict], article_ids: set[str]) -> list[dict]:
@@ -75,9 +90,13 @@ def main() -> int:
     ap.add_argument("dataset", type=Path)
     ap.add_argument("--output", type=Path, default=HERE / "datasets" / "testcases.yaml")
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--split", choices=["dev", "holdout"])
     a = ap.parse_args()
     article_ids = {x["id"] for x in json.loads(ARTICLES.read_text(encoding="utf-8"))["articles"]}
     rows = read_rows(a.dataset)
+    if a.split:
+        assigned = split_scenarios(rows)
+        rows = [r for r in rows if assigned[r["scenario_id"]] == a.split]
     if a.limit:
         rows = rows[: a.limit]
     cases = to_testcases(rows, article_ids)
