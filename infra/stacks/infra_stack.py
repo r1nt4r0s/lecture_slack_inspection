@@ -148,8 +148,25 @@ class InfraStack(Stack):
             "DetectionMode",
             type="String",
             default="auto",
-            allowed_values=["auto", "llm_score", "decisions", "luna"],
-            description="Violation detection mode (auto, llm_score, decisions, luna; auto resolves to llm_score if OPENAI_MODEL is gpt-4o-mini, otherwise decisions).",
+            allowed_values=["auto", "llm_score", "decisions", "luna", "bedrock_b", "bedrock"],
+            description="Violation detection mode (auto, llm_score, decisions, luna, bedrock_b, bedrock; auto resolves to llm_score if OPENAI_MODEL is gpt-4o-mini, otherwise decisions).",
+        )
+
+        bedrock_model_id = CfnParameter(
+            self,
+            "BedrockModelId",
+            type="String",
+            default="us.amazon.nova-lite-v1:0",
+            allowed_pattern=r"us\.amazon\.nova-.+",
+            description="Bedrock US inference profile ID used when DetectionMode is bedrock or bedrock_b.",
+        )
+
+        bedrock_region = CfnParameter(
+            self,
+            "BedrockRegion",
+            type="String",
+            default="us-east-1",
+            description="Region to call Bedrock in (may differ from the stack region).",
         )
 
         min_severity_to_alert = CfnParameter(
@@ -193,7 +210,8 @@ class InfraStack(Stack):
                 directory="../lambda/",
                 exclude=["app_alert", "app_oauth", "app_remind", "app_batch", "app_admin"],
             ),
-            timeout=Duration.seconds(30),
+            # 判定 (LLM の再試行と予備の経路を含む) を終えられる長さ。Slack への返事はキューに入れた時点で済む
+            timeout=Duration.seconds(90),
             memory_size=512,
             log_retention=logs.RetentionDays.ONE_WEEK,
             environment={
@@ -234,8 +252,8 @@ class InfraStack(Stack):
         inspect_queue = sqs.Queue(
             self,
             "InspectQueue",
-            # AWS の推奨に合わせ、Lambda の制限時間 (30 秒) の 6 倍
-            visibility_timeout=Duration.seconds(180),
+            # AWS の推奨に合わせ、Lambda の制限時間 (90 秒) の 6 倍
+            visibility_timeout=Duration.seconds(540),
             retention_period=Duration.days(4),
             enforce_ssl=True,
             dead_letter_queue=sqs.DeadLetterQueue(
@@ -437,6 +455,20 @@ class InfraStack(Stack):
         lambda_b.add_to_role_policy(runtime_policy)
         lambda_d.add_to_role_policy(runtime_policy)
         lambda_e.add_to_role_policy(runtime_policy)
+
+        # US の推論プロファイルは複数のリージョンのモデルに振り分けるため、モデルのリージョンは限定しない
+        bedrock_policy = iam.PolicyStatement(
+            actions=["bedrock:InvokeModel"],
+            resources=[
+                f"arn:aws:bedrock:{bedrock_region.value_as_string}:{self.account}"
+                f":inference-profile/{bedrock_model_id.value_as_string}",
+                "arn:aws:bedrock:*::foundation-model/amazon.nova-*",
+            ],
+        )
+        for fn in (lambda_a, lambda_e):
+            fn.add_to_role_policy(bedrock_policy)
+            fn.add_environment("BEDROCK_MODEL_ID", bedrock_model_id.value_as_string)
+            fn.add_environment("BEDROCK_REGION", bedrock_region.value_as_string)
 
         oauth_policy = iam.PolicyStatement(
             actions=["ssm:GetParameter", "ssm:PutParameter"],
