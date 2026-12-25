@@ -10,6 +10,9 @@ from aws_cdk import (
     aws_iam as iam,
     aws_events as events,
     aws_events_targets as targets,
+    aws_cloudwatch as cloudwatch,
+    aws_lambda_event_sources as event_sources,
+    aws_sqs as sqs,
 )
 from constructs import Construct
 
@@ -213,6 +216,54 @@ class InfraStack(Stack):
         lambda_a.node.default_child.add_property_override(
             "ImageConfig",
             {"Command": ["app_inspect.handler.lambda_handler"]},
+        )
+
+        # -----------------------------
+        # 3.5 投稿のキュー: 受け付けと判定を分け、投稿の集中と一時的なエラーを吸収する
+        # -----------------------------
+        inspect_max_receive_count = 5
+        # 判定が並ぶ数の上限。LLM・Notion のレート制限に合わせて調整する
+        inspect_max_concurrency = 5
+
+        inspect_dlq = sqs.Queue(
+            self,
+            "InspectDeadLetterQueue",
+            retention_period=Duration.days(14),
+            enforce_ssl=True,
+        )
+        inspect_queue = sqs.Queue(
+            self,
+            "InspectQueue",
+            # AWS の推奨に合わせ、Lambda の制限時間 (30 秒) の 6 倍
+            visibility_timeout=Duration.seconds(180),
+            retention_period=Duration.days(4),
+            enforce_ssl=True,
+            dead_letter_queue=sqs.DeadLetterQueue(
+                queue=inspect_dlq, max_receive_count=inspect_max_receive_count
+            ),
+        )
+        inspect_queue.grant_send_messages(lambda_a)
+        lambda_a.add_environment("INSPECT_QUEUE_URL", inspect_queue.queue_url)
+        lambda_a.add_environment("INSPECT_MAX_RECEIVE_COUNT", str(inspect_max_receive_count))
+        lambda_a.add_event_source(
+            event_sources.SqsEventSource(
+                inspect_queue,
+                batch_size=1,
+                max_concurrency=inspect_max_concurrency,
+                report_batch_item_failures=True,
+            )
+        )
+        # 1 件でも DLQ に入ったら、判定されていない投稿がある
+        cloudwatch.Alarm(
+            self,
+            "InspectDlqAlarm",
+            metric=inspect_dlq.metric_approximate_number_of_messages_visible(
+                period=Duration.minutes(1)
+            ),
+            threshold=1,
+            evaluation_periods=1,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+            alarm_description="判定できずに DLQ に残った投稿があります (見逃しのおそれ)",
         )
 
         # -----------------------------
