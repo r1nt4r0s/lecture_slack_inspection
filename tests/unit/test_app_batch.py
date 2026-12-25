@@ -129,3 +129,24 @@ def test_moderate_passes_model_to_run_moderation(mocker):
         "gpt-5.1-mini",
         "sample",
     )
+
+
+def test_batch_reports_undetermined_posts(mocker):
+    """判定できなかった投稿は「違反なし」に混ぜず、ts を結果に残す"""
+    import app_batch.handler as batch
+    from app_inspect.services.models import ModerationResult
+
+    cfg = mocker.MagicMock(use_mock_openai=False, sleep_ms=0, max_messages_per_invoke=10)
+    mocker.patch.object(batch, "load_config", return_value=cfg)
+    mocker.patch.object(batch, "WebClient")
+    mocker.patch.object(batch, "OpenAI")
+    mocker.patch.object(batch, "iter_channel_messages", return_value=iter([{"ts": "1.0", "text": "投稿"}]))
+    mocker.patch.object(batch, "run_moderation", return_value=ModerationResult(
+        is_violation=False, severity="low", categories=[], rationale="", recommended_reply="",
+        undetermined=True,
+    ))
+
+    result = batch.lambda_handler({"team_id": "T1", "channel_id": "C1", "dry_run": True}, None)
+
+    assert result["undetermined_ts"] == ["1.0"]
+    assert result["violations"] == 0

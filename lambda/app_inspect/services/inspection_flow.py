@@ -3,13 +3,14 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.notion_client import NotionClient
-from common.observability import log_error, log_info
+from common.observability import emit_metric, log_error, log_info, log_warn
 
 from ..components.slack_identity import resolve_slack_identity
 from ..components.slack_notifier import (
     send_edit_closed_reply,
     send_edit_still_violation_reply,
     send_new_violation_alert,
+    send_undetermined_alert,
 )
 from .models import InspectEvent, ModerationResult, severity_rank
 from .violation_transition import decide_edit_transition
@@ -158,6 +159,27 @@ def _create_violation_record_and_alert(
     return {"statusCode": 200, "body": "ok"}
 
 
+def _handle_undetermined(
+    *, context: Any, cfg: Any, inspect_event: InspectEvent, slack_client: Any, notify: bool,
+) -> dict:
+    """判定できなかった投稿。notify=False は、呼び出し元が後で判定し直す場合"""
+    log_warn(context, action="judge", result="undetermined", will_retry=not notify)
+    emit_metric(context, "DetectionUndetermined", 1)
+    if notify:
+        try:
+            send_undetermined_alert(
+                slack_client=slack_client,
+                admin_channel_id=cfg.alert_private_channel_id,
+                origin_channel_id=inspect_event.channel_id,
+                message_ts=inspect_event.message_ts,
+                was_edited=inspect_event.kind == "edited_message",
+            )
+        except Exception as e:
+            log_error(context, action="undetermined_notify", error=e)
+            return {"statusCode": 200, "body": "error_handled"}
+    return {"statusCode": 200, "body": "undetermined"}
+
+
 def handle_new_message(
     *,
     context: Any,
@@ -166,8 +188,15 @@ def handle_new_message(
     slack_client: Any,
     notion: NotionClient,
     moderate_text: Callable[[str], ModerationResult],
+    notify_undetermined: bool = True,
 ) -> dict:
     result = moderate_text(inspect_event.text)
+
+    if result.undetermined is True:
+        return _handle_undetermined(
+            context=context, cfg=cfg, inspect_event=inspect_event,
+            slack_client=slack_client, notify=notify_undetermined,
+        )
 
     if not result.is_violation or severity_rank(result.severity) < severity_rank(cfg.min_severity_to_alert):
         log_info(context, action="judge", result="not_violation")
@@ -195,8 +224,17 @@ def handle_edited_message(
     slack_client: Any,
     notion: NotionClient,
     moderate_text: Callable[[str], ModerationResult],
+    notify_undetermined: bool = True,
 ) -> dict:
     result = moderate_text(inspect_event.text)
+
+    # 判定の失敗を「違反ではなくなった」と扱うと、警告中の記録を誤って対応終了にしてしまう
+    if result.undetermined is True:
+        return _handle_undetermined(
+            context=context, cfg=cfg, inspect_event=inspect_event,
+            slack_client=slack_client, notify=notify_undetermined,
+        )
+
     existing_page = notion.find_violation_by_message_ts(inspect_event.message_ts)
 
     decision = decide_edit_transition(

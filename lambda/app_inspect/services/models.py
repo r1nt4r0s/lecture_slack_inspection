@@ -15,6 +15,8 @@ class ModerationResult:
     confidence: float = 0.0
     article_id: str | None = None
     method: str | None = None
+    # LLM の失敗で結論が出なかった。is_violation=False でも「違反なし」と扱ってはならない
+    undetermined: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,7 @@ def normalize_result(raw: dict) -> ModerationResult:
         confidence=raw.get("confidence", 0.0),
         article_id=raw.get("article_id"),
         method=method,
+        undetermined=bool(raw.get("undetermined", False)),
     )
 
 

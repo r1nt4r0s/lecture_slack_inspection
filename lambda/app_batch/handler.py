@@ -8,7 +8,7 @@ from typing import Any, Optional
 from slack_sdk import WebClient
 from openai import OpenAI
 
-from common.observability import build_context, log_info, log_error, emit_metric, Timer
+from common.observability import build_context, log_info, log_warn, log_error, emit_metric, Timer
 from common.notion_client import NotionClient
 from app_inspect.services.moderation import run_moderation
 from app_inspect.services.models import severity_rank, ModerationResult
@@ -41,6 +41,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
         scanned = 0
         violations = 0
         duplicates = 0
+        undetermined_ts: list[str] = []
         next_oldest: Optional[str] = None
 
         for msg in iter_channel_messages(slack, channel_id, oldest=oldest, latest=latest, sleep_ms=cfg.sleep_ms):
@@ -55,6 +56,10 @@ def lambda_handler(event: dict, context: Any) -> dict:
                 continue
 
             result = _moderate(cfg, openai_client, text)
+            if result.undetermined is True:
+                undetermined_ts.append(msg.get("ts"))
+                log_warn(ctx, action="batch_undetermined", ts=msg.get("ts"))
+                continue
             if not result.is_violation:
                 continue
 
@@ -84,6 +89,7 @@ def lambda_handler(event: dict, context: Any) -> dict:
         emit_metric(ctx, "BatchScanned", scanned)
         emit_metric(ctx, "BatchViolations", violations)
         emit_metric(ctx, "BatchDuplicates", duplicates)
+        emit_metric(ctx, "BatchUndetermined", len(undetermined_ts))
         emit_metric(ctx, "BatchTotalMs", timer.ms(), unit="Milliseconds")
 
         result = {
@@ -92,6 +98,8 @@ def lambda_handler(event: dict, context: Any) -> dict:
             "violations": violations,
             "duplicates": duplicates,
             "dry_run": dry_run,
+            "undetermined": len(undetermined_ts),
+            "undetermined_ts": undetermined_ts,
             "next_oldest": next_oldest,
         }
         log_info(ctx, action="batch_done", **result)

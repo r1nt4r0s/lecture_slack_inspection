@@ -2,7 +2,8 @@
 ISS-01: 違反かどうかを決める段の失敗が「違反なし」になる
 docs/requirements/issues.md の該当の節: ## 詳細 > ### ISS-01 違反かどうかを決める段の失敗が「違反なし」になる
 
-今の動きを固定する特性テスト。不具合を直したら期待値を書き換えること。
+判定の失敗は undetermined=True で区別し、運営に確認を求める形に直した。
+is_violation は False のままなので、呼び出し側は undetermined を先に見ること。
 """
 
 import json
@@ -70,8 +71,8 @@ def test_decisions_both_paths_exception_returns_non_violation(mocker):
     assert result.confidence == 0.0
 
 
-def test_run_moderation_detector_exception_returns_non_violation(mocker):
-    """run_moderation 内で ViolationDetector.detect が例外を投げた場合、is_violation=False、method=None が返ることを確認。"""
+def test_run_moderation_detector_exception_is_undetermined(mocker):
+    """run_moderation 内で ViolationDetector.detect が例外を投げた場合、is_violation=False、method=None、undetermined=True が返ることを確認。"""
     mock_detector_cls = mocker.patch("app_inspect.services.moderation.ViolationDetector")
     mock_detector_inst = mock_detector_cls.return_value
     mock_detector_inst.detect.side_effect = RuntimeError("Detector crash")
@@ -81,6 +82,7 @@ def test_run_moderation_detector_exception_returns_non_violation(mocker):
 
     assert result.is_violation is False
     assert result.method is None
+    assert result.undetermined is True
 
 
 def test_contrast_stage2_failure_preserves_violation():
@@ -114,8 +116,8 @@ def test_contrast_stage2_failure_preserves_violation():
     assert result.article_id == "11-v"
 
 
-def test_moderation_executor_detection_failure_emits_latency_only_and_no_error_log(mocker):
-    """moderation_executor 実行時に ViolationDetector が例外を投げても、メトリクスは InferenceLatencyMs のみ記録され、log_error は呼ばれないことを確認。"""
+def test_moderation_executor_detection_failure_is_undetermined(mocker):
+    """moderation_executor 実行時に ViolationDetector が例外を投げても、結果が undetermined になることを確認（ログとメトリクスは inspection_flow が出す）。"""
     mock_emit_metric = mocker.patch("app_inspect.handler.emit_metric")
     mock_log_error = mocker.patch("app_inspect.handler.log_error")
 
@@ -138,6 +140,7 @@ def test_moderation_executor_detection_failure_emits_latency_only_and_no_error_l
     result = moderate_fn("テスト投稿")
 
     assert result.is_violation is False
+    assert result.undetermined is True
     assert mock_emit_metric.call_count == 1
     call_metric_name = mock_emit_metric.call_args[0][1]
     assert call_metric_name == "InferenceLatencyMs"

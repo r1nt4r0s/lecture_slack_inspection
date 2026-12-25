@@ -105,6 +105,32 @@ def send_new_violation_alert(
     )
 
 
+def send_undetermined_alert(
+    *,
+    slack_client: Any,
+    admin_channel_id: str,
+    origin_channel_id: str,
+    message_ts: str,
+    was_edited: bool,
+) -> dict:
+    """自動判定ができなかった投稿を、人の確認に回す。本文は載せず、元の投稿へのリンクだけを示す"""
+    try:
+        link = slack_client.chat_getPermalink(
+            channel=origin_channel_id, message_ts=message_ts
+        ).get("permalink")
+    except Exception:
+        link = None
+    target = f"<{link}|元の投稿>" if link else f"<#{origin_channel_id}> の投稿（ts: {message_ts}）"
+    kind = "編集後の投稿" if was_edited else "投稿"
+    return slack_client.chat_postMessage(
+        channel=admin_channel_id,
+        text=(
+            f"⚠️ *{kind}を自動で判定できませんでした*（違反なしと判定したわけではありません）\n"
+            f"{target} を目で確認してください。"
+        ),
+    )
+
+
 def send_edit_still_violation_reply(
     *,
     slack_client: Any,

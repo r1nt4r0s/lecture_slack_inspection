@@ -3,6 +3,9 @@ from openai import OpenAI
 from .models import ModerationResult, normalize_result
 from .violation_detector import ViolationDetector
 
+# ViolationDetector は判定の段が失敗すると、この文字列で始まる理由を付けて is_violation=False を返す
+_DETECTION_ERROR_PREFIX = "LLM判定エラー"
+
 
 
 def _confidence_to_severity(confidence: float) -> str:
@@ -41,6 +44,7 @@ def run_moderation(
             "confidence": result.confidence,
             "article_id": result.article_id,
             "method": result.method,
+            "undetermined": result.reason.startswith(_DETECTION_ERROR_PREFIX),
         })
     except Exception as e:
         print(f"Detection error: {e}")
@@ -48,4 +52,5 @@ def run_moderation(
             "is_violation": False,
             "rationale": f"Error: {e}",
             "method": None,
+            "undetermined": True,
         })
