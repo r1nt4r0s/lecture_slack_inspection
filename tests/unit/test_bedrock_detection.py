@@ -62,7 +62,7 @@ def test_baseline_unknown_decision_is_an_error_not_safe(bedrock):
 def test_improved_uses_one_call_with_cached_common_prompt(bedrock):
     client, stub = bedrock
     stub.add_response("converse", _tool_response(
-        {"summary": "要約", "stance": "doing", "act": "account_sharing", "certainty": "low"}),
+        {"summary": "要約", "act": "account_sharing", "certainty": "low"}),
         {**EXPECTED, "system": ANY})
 
     r = _detect(client, "bedrock")
@@ -74,7 +74,7 @@ def test_improved_uses_one_call_with_cached_common_prompt(bedrock):
 def test_improved_puts_local_rules_after_the_cache_point(mocker):
     client = mocker.MagicMock()
     client.converse.return_value = _tool_response(
-        {"summary": "", "stance": "doing", "act": "local_rule:ws-1", "certainty": "high"})
+        {"summary": "", "act": "local_rule:ws-1", "certainty": "high"})
 
     r = _detect(client, "bedrock", [{"id": "ws-1", "article": "独自", "content": "独自ルール"}])
 
@@ -85,7 +85,7 @@ def test_improved_puts_local_rules_after_the_cache_point(mocker):
 
 @pytest.mark.parametrize("first", [
     TEXT_ONLY,
-    _tool_response({"summary": "", "stance": "doing", "act": "unknown", "certainty": "high"}),
+    _tool_response({"summary": "", "act": "unknown", "certainty": "high"}),
 ])
 def test_improved_falls_back_to_route_b_when_output_is_unusable(bedrock, first):
     client, stub = bedrock
@@ -116,3 +116,12 @@ def test_openai_key_is_read_only_when_openai_is_used(mocker, monkeypatch, module
     module.load_config("T1")
 
     assert (mocker.call("OPENAI_API_KEY_PARAM_NAME") in get_secret.call_args_list) is reads_key
+
+
+def test_malformed_tool_output_error_falls_back_to_route_b(bedrock):
+    client, stub = bedrock
+    stub.add_client_error("converse", "ModelErrorException")
+    stub.add_response("converse", _tool_response(
+        {"decision": "safe", "candidates": [], "reason": "r"}), EXPECTED)
+
+    assert _detect(client, "bedrock").method == "Bedrock-fallback"

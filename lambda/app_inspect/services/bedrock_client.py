@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 DEFAULT_MODEL_ID = "us.amazon.nova-lite-v1:0"
 DEFAULT_REGION = "us-east-1"
@@ -80,7 +81,13 @@ def converse_json(
     if system:
         request["system"] = system
 
-    resp = client.converse(**request)
+    try:
+        resp = client.converse(**request)
+    except ClientError as e:
+        # Nova がツールの出力の形を崩したときのエラー。通信の失敗ではなく、出力が使えない扱いにする
+        if e.response.get("Error", {}).get("Code") == "ModelErrorException":
+            raise BedrockOutputError(str(e)) from e
+        raise
     content = ((resp.get("output") or {}).get("message") or {}).get("content") or []
     for block in content:
         tool_use = block.get("toolUse")

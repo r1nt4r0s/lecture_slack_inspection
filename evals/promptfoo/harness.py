@@ -237,7 +237,7 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
             continue
         dec = next((c for c in calls if c.get("api") == "decisions" and c.get("status") == 200), {})
         return {"error": None, "is_violation": bool(res.is_violation), "article_id": res.article_id,
-                "confidence": res.confidence, "method": res.method, "latency_sec": sec,
+                "confidence": res.confidence, "method": res.method, "reason": res.reason, "latency_sec": sec,
                 "attempts": attempt + 1, "p_warn": dec.get("p_warn"), "article_top3": dec.get("article_top3"),
                 "calls": calls, "cost_usd": round(cost_of(calls), 7)}
     return {"error": last_err, "is_violation": None, "article_id": None, "confidence": None, "method": None,

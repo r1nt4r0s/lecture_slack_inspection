@@ -53,7 +53,7 @@ All functions share a single Dockerfile (`lambda/Dockerfile`) but each image exc
 
 Detection is a **single LLM judge over all articles**. `ViolationDetector.detect()` concatenates every article in `common/data/articles.json` plus any per-workspace `extra_articles` and sends them with the post to the model. Prompt is `services/data/prompts/judge_violation.txt`, `response_format` is `judge_violation.response_format.json`; the model returns a `violation_score` 0–100 and the violation threshold is `>= 51`.
 
-Bedrock modes (`DETECTION_MODE=bedrock_b|bedrock`) bypass OpenAI entirely: `bedrock_b` is route B on the Converse API; `bedrock` asks for stance + act only and derives the verdict and article from the table in `services/act_judge.py`. An LLM failure is reported as `ModerationResult.undetermined`, never as non-violation.
+Bedrock modes (`DETECTION_MODE=bedrock_b|bedrock`) bypass OpenAI entirely: `bedrock_b` is route B on the Converse API; `bedrock` asks only for the act (safe and violating acts are listed side by side) plus an `asks_permission` flag, and derives the verdict and article from the table in `services/act_judge.py`. An LLM failure is reported as `ModerationResult.undetermined`, never as non-violation.
 
 The old **RAG** (top-3 article retrieval via embeddings) and the **NG-word fast-path** (`services/data/ng_patterns.json`) were both **removed** (commit `0f1147d`) — the model context is large enough to pass the full ~24-article rule set every time. `ng_patterns.json` is dead and `text-embedding-*` is no longer used; do not reintroduce them without checking the `violation_detector.py` module docstring.
 

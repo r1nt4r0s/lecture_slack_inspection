@@ -32,7 +32,7 @@ DECISION_WARN_THRESHOLD = 0.5
 TOP_K = 3
 
 # bedrock_b: 経路 B の呼び出し先だけを Bedrock に替えたもの (ベースライン)
-# bedrock: 行為と立場の分類による判定 (改善版。act_judge.py)
+# bedrock: 行為の分類による判定 (改善版。act_judge.py)
 BEDROCK_MODES = ("bedrock_b", "bedrock")
 
 
