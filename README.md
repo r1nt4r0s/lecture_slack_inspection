@@ -2,13 +2,14 @@
 
 AIエンジニアリング実践講座 2026 最終課題 PJT04「Slack 監視 App の違反検知の精度向上と多言語対応」の実装です。
 
-> **現在の状態**: Bedrock の呼び出しと、改善版の判定ロジックの `ViolationDetector` への組み込みは未完了です。精度・費用・判定時間は 1 件も実測していません。下の表の「未測定」は、実測するまで埋めません。
+> **現在の状態**: 実装は完了しましたが、実際の Bedrock はまだ一度も呼んでおらず、精度・費用・判定時間は 1 件も実測していません（評価の流れは、固定の応答を返す模擬サーバーで動くことだけを確認）。下の表の「未測定」は、実測するまで埋めません。
 
 ## ① 取り組んだ課題と内容
 
 | 課題・要件 | 内容 | 状態 |
 |---|---|---|
-| 課題 1・2（精度・言語差） | 行為と立場の分類による判定ロジック | ロジックとテストは完了。組み込みと実測は未 |
+| 課題 1・2（精度・言語差） | Bedrock 版ベースライン（`bedrock_b`）と、行為と立場の分類による改善版（`bedrock`） | 実装とテストは完了。実測は未 |
+| 課題 3（費用） | 警告時も 1 回の呼び出しで済ませ、共通のプロンプトをキャッシュする | 実装済み。実測は未 |
 | 課題 4 / O-2（条文の一貫性） | 行為と条文を 1 対 1 の表で対応させる | 同上 |
 | 課題 5 / O-8（投稿の増加） | SQS での非同期化、並列数の上限、DLQ、アラーム | 実装とテストは完了。`cdk synth` まで確認。デプロイは未 |
 | O-1（評価データの追加） | 未収録の 4 言語と、判定を操作する投稿の計 30 件 | 作成済み。実測は未 |
@@ -19,14 +20,18 @@ AIエンジニアリング実践講座 2026 最終課題 PJT04「Slack 監視 Ap
 
 **今の方式**は「警告すべきか」を LLM に直接答えさせ、警告するときは 2 回目の呼び出しで条文を選びます。
 
-**改善版**（`lambda/app_inspect/services/act_judge.py`、`data/prompts/judge_act.txt`）は 1 回の呼び出しで次の順に出力させ、警告の要否と条文はコードの表で決めます。
+環境変数 `DETECTION_MODE`（CDK では `DetectionMode`）に次の 2 つを追加しました。既定値は変えていません。
+
+**`bedrock_b`（ベースライン）** は、経路 B のプロンプトと 2 段の構成を変えず、呼び出し先だけを Bedrock の Converse API に替えたものです。出力の形はツールの強制で指定し、`topK=1` でぶれを抑えます。
+
+**`bedrock`（改善版）**（`lambda/app_inspect/services/act_judge.py`、`data/prompts/judge_act.txt`）は 1 回の呼び出しで次の順に出力させ、警告の要否と条文はコードの表で決めます。
 
 1. `summary`: 投稿の日本語の要約。判定の前に意味を日本語でそろえ、言語差を減らす狙い。運営が外国語の投稿を確認する助けにもなる
 2. `stance`: 投稿者の立場（している・尋ねている・報告している）。ルールの質問や違反の報告を、違反と取り違える誤検知を減らす狙い
 3. `act`: 行為の種類（15 種類とワークスペース独自のルール）。同じ行為には必ず同じ条文が付く
 4. `certainty`: 確かさ。低くても、違反に分類したものは通知する（見逃しの回避を優先）
 
-これらは設計上の狙いで、効果はまだ確かめていません。
+これらは設計上の狙いで、効果はまだ確かめていません。出力が決めた形に合わないときは、経路 B で判定し直します。
 
 **判定できなかった投稿**: これまでは LLM の失敗が「違反なし」になり、編集の判定に失敗すると警告中の記録まで対応終了にしていました。今は区別し、運営用チャンネルに元の投稿へのリンクを送ります。
 
@@ -40,12 +45,17 @@ AIエンジニアリング実践講座 2026 最終課題 PJT04「Slack 監視 Ap
 cd evals/promptfoo
 # 調整には dev だけを使い、holdout は最後の確認だけに使う（同じ場面の 6 言語は必ず同じ側に入る）
 ../.venv/bin/python load_dataset.py <データセット>/eval_posts.jsonl --split dev
-npx promptfoo eval --no-cache -o output/baseline.json
-# 方式を変えて output/improved.json を作ったあと
+export PROMPTFOO_PYTHON=$PWD/../.venv/bin/python PROMPTFOO_DISABLE_TELEMETRY=1
+export AWS_PROFILE=<Bedrock を使えるプロファイル>
+export BEDROCK_REGION=us-east-1
+EVAL_MODE=bedrock_b npx promptfoo eval --no-cache -o output/baseline.json
+EVAL_MODE=bedrock npx promptfoo eval --no-cache -o output/improved.json
 ../.venv/bin/python compare.py output/baseline.json output/improved.json
 ```
 
-`compare.py` は、取りこぼしが全体かいずれかの言語で増えるか、誤検知が全体で増えると、終了コード 1 で「採用できない」とします。判定の失敗は取りこぼしに数えます。
+`compare.py` は、取りこぼしが全体かいずれかの言語で増えるか、誤検知が全体で増えると、終了コード 1 で「採用できない」とします。判定の失敗は取りこぼしに数えます。モデルは `promptfooconfig.yml` の `model` で変えられます（既定は `us.amazon.nova-lite-v1:0`）。
+
+費用の計算に使う Nova の単価は、AWS の料金ページで確かめていません。報告に使う前に `harness.py` の `PRICES` を確認してください。
 
 | 方式（354 件） | 取りこぼし | 誤検知 | 再現率 | 適合率 | 1 投稿の費用 |
 |---|---|---|---|---|---|
