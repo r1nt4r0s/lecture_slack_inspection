@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass
 from common.secret_manager import get_secret, get_parameter_by_name
+from .violation_detector import uses_bedrock
 
 @dataclass(frozen=True)
 class InspectConfig:
@@ -44,7 +45,8 @@ def load_config(team_id: str) -> InspectConfig:
     return InspectConfig(
         slack_bot_token=slack_bot_token,
         slack_signing_secret=load_signing_secret(),
-        openai_api_key=get_secret("OPENAI_API_KEY_PARAM_NAME"),
+        # Bedrock は実行ロールで認証するので、OpenAI のキーが無くても動くようにする
+        openai_api_key="" if uses_bedrock() else get_secret("OPENAI_API_KEY_PARAM_NAME"),
         notion_api_key=get_secret("NOTION_API_KEY_PARAM_NAME"),
         alert_private_channel_id=alert_channel_id,
         notion_db_id=_get_env("NOTION_DB_ID"),

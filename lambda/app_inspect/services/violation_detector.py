@@ -14,6 +14,14 @@ from typing import Optional
 
 import requests
 
+from . import act_judge
+from .bedrock_client import (
+    BedrockOutputError,
+    converse_json,
+    create_runtime_client,
+    model_id_from_env,
+)
+
 logger = logging.getLogger(__name__)
 
 DECISIONS_API_URL = "https://api.openai.com/v1/decisions"
@@ -22,6 +30,20 @@ DECISIONS_TIMEOUT_SECONDS = 10
 DECISION_WARN_THRESHOLD = 0.5
 
 TOP_K = 3
+
+# bedrock_b: 経路 B の呼び出し先だけを Bedrock に替えたもの (ベースライン)
+# bedrock: 行為と立場の分類による判定 (改善版。act_judge.py)
+BEDROCK_MODES = ("bedrock_b", "bedrock")
+
+
+def resolve_configured_mode(detection_mode: Optional[str] = None) -> str:
+    """指定された方式 (省略時は環境変数 DETECTION_MODE) を小文字にそろえて返す。空なら auto"""
+    raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
+    return (raw or "").strip().lower() or "auto"
+
+
+def uses_bedrock(detection_mode: Optional[str] = None) -> bool:
+    return resolve_configured_mode(detection_mode) in BEDROCK_MODES
 
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 _COMMON_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "common", "data")
@@ -116,17 +138,20 @@ class ViolationDetector:
         judge_model: str,
         articles_path: Optional[str] = None,
         detection_mode: Optional[str] = None,
+        bedrock_client=None,
     ):
         self.client = openai_client
         self.judge_model = judge_model
 
-        mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
-        mode = mode_raw.strip().lower() if mode_raw else ""
-        if not mode:
+        mode = resolve_configured_mode(detection_mode)
+        if mode not in ("auto", "llm_score", "decisions", "luna", *BEDROCK_MODES):
+            logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode)
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna"):
-            logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
-            mode = "auto"
+
+        self.bedrock_client = None
+        if mode in BEDROCK_MODES:
+            self.bedrock_client = bedrock_client or create_runtime_client()
+            self.judge_model = model_id_from_env()
 
         if mode == "auto":
             judge_model_norm = (self.judge_model or "").strip().lower()
@@ -181,6 +206,11 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
+        elif self.detection_mode == "bedrock_b":
+            result = self._judge_by_chat_pipeline(text, articles)
+            method = "Bedrock-B"
+        elif self.detection_mode == "bedrock":
+            result, method = self._judge_by_act(text, articles, extra_articles)
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -268,6 +298,27 @@ class ViolationDetector:
                 "reason": f"LLM判定エラー: {e}",
             }
 
+    def _ask_json(self, prompt: str, name: str, schema: dict) -> dict:
+        """schema の形の JSON を LLM に出させる。呼び出し先 (OpenAI / Bedrock) の違いをここに閉じる"""
+        if self.bedrock_client is not None:
+            return converse_json(
+                self.bedrock_client,
+                model_id=self.judge_model,
+                user_text=prompt,
+                schema=schema,
+                tool_name=name,
+            )
+        resp = self.client.chat.completions.create(
+            model=self.judge_model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": name, "strict": True, "schema": schema},
+            },
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        return json.loads(content) if content else {}
+
     def _choose_article(self, text: str, candidates: list[dict]) -> dict:
         if not candidates:
             raise ValueError("candidates cannot be empty")
@@ -285,30 +336,15 @@ class ViolationDetector:
         prompt = _render_template(prompt_template, text=text)
 
         candidate_ids = [c["id"] for c in candidates if "id" in c]
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "article_choice",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "article_id": {"type": "string", "enum": candidate_ids},
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["article_id", "reason"],
-                    "additionalProperties": False,
-                },
+        r = self._ask_json(prompt, "article_choice", {
+            "type": "object",
+            "properties": {
+                "article_id": {"type": "string", "enum": candidate_ids},
+                "reason": {"type": "string"},
             },
-        }
-
-        resp = self.client.chat.completions.create(
-            model=self.judge_model,
-            messages=[{"role": "user", "content": prompt}],
-            response_format=response_format,
-        )
-        content = (resp.choices[0].message.content or "").strip()
-        r = json.loads(content) if content else {}
+            "required": ["article_id", "reason"],
+            "additionalProperties": False,
+        })
         return {
             "article_id": r.get("article_id"),
             "reason": r.get("reason", ""),
@@ -431,6 +467,32 @@ class ViolationDetector:
             "candidates": candidate_ids,
         }
 
+    def _judge_by_act(
+        self, text: str, articles: list, extra_articles: Optional[list]
+    ) -> tuple[dict, str]:
+        """(判定の結果, 方法の名前)"""
+        request = act_judge.build_request(text, extra_articles)
+        # 全投稿で共通の部分までをキャッシュする。独自ルールはワークスペースごとに違うので後ろに置く
+        system = [{"text": request.system}, {"cachePoint": {"type": "default"}}]
+        if request.system_local:
+            system.append({"text": request.system_local})
+        try:
+            output = converse_json(
+                self.bedrock_client,
+                model_id=self.judge_model,
+                system=system,
+                user_text=request.user,
+                schema=request.schema,
+                tool_name="record_classification",
+            )
+            return act_judge.interpret(output, extra_articles), "Bedrock"
+        except (BedrockOutputError, act_judge.InvalidJudgement) as e:
+            # 同じ問い方をやり直しても同じ出力になりやすいので、問い方の違う経路 B で判定する
+            logger.warning("Act judgement is unusable, falling back to route B: %s", e)
+            return self._judge_by_chat_pipeline(text, articles), "Bedrock-fallback"
+        except Exception as e:
+            return {"is_violation": False, "reason": f"LLM判定エラー: {e}"}, "Bedrock"
+
     def _judge_by_chat_pipeline(self, text: str, articles: list) -> dict:
         articles_text = _articles_text(articles)
 
@@ -443,37 +505,28 @@ class ViolationDetector:
         prompt = part1 + part2 + part3
 
         article_ids = [a["id"] for a in articles]
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "warn_decision_cands",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "decision": {"type": "string", "enum": ["warn", "safe"]},
-                        "candidates": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": article_ids},
-                        },
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["decision", "candidates", "reason"],
-                    "additionalProperties": False,
+        schema = {
+            "type": "object",
+            "properties": {
+                "decision": {"type": "string", "enum": ["warn", "safe"]},
+                "candidates": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": article_ids},
                 },
+                "reason": {"type": "string"},
             },
+            "required": ["decision", "candidates", "reason"],
+            "additionalProperties": False,
         }
+        tag = "[bedrock]" if self.bedrock_client is not None else "[luna]"
 
         try:
-            resp = self.client.chat.completions.create(
-                model=self.judge_model,
-                messages=[{"role": "user", "content": prompt}],
-                response_format=response_format,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            r = json.loads(content) if content else {}
+            r = self._ask_json(prompt, "warn_decision_cands", schema)
 
             decision = r.get("decision")
+            if self.bedrock_client is not None and decision not in ("warn", "safe"):
+                # ツールの出力は enum を保証しない。未知の値を「違反なし」に落とさない
+                raise ValueError(f"unknown decision: {decision!r}")
             is_warn = (decision == "warn")
             step1_reason = r.get("reason", "")
 
@@ -501,10 +554,10 @@ class ViolationDetector:
                 article_id, step2_reason = self._pick_article(
                     text, candidate_ids, articles, step1_reason
                 )
-                final_reason = f"[luna] {step2_reason}"
+                final_reason = f"{tag} {step2_reason}"
             else:
                 article_id = None
-                final_reason = f"[luna] {step1_reason}"
+                final_reason = f"{tag} {step1_reason}"
 
             return {
                 "is_violation": is_warn,
